@@ -1,5 +1,7 @@
 # Android app research notes
 
+> The native detection and local-only tuning described below were replaced by the reaction check in `reaction-check-design.md`.
+
 ## Existing sleep app patterns
 
 - Sleep Cycle and similar smart alarm apps emphasize smart wake windows, sound/motion based sleep tracking, snore/noise detection, sleep reports, and bedside placement.

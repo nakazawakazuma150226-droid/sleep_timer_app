@@ -40,6 +40,7 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingWebPermission;
     private WebView webView;
     private NativeAlarmPlayer previewAlarmPlayer;
+    private CuePlayer previewCuePlayer;
     private final Runnable stopPreviewAlarmRunnable = this::stopPreviewAlarm;
     private final BroadcastReceiver sleepDetectionReceiver = new BroadcastReceiver() {
         @Override
@@ -112,9 +113,16 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onDestroy() {
+        if (previewCuePlayer != null) previewCuePlayer.release();
+        super.onDestroy();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         sendPermissionStatusToWeb();
+        sendSessionToWeb();
     }
 
     @Override
@@ -169,7 +177,7 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void startSleepDetection(int minutes, int sensitivity, String placementMode, boolean fallbackEnabled, String alarmTone) {
+        public void startSleepDetection(int minutes, int sensitivity, String cueType, boolean fallbackEnabled, String alarmTone) {
             runOnUiThread(() -> {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, REQUEST_RECORD_AUDIO);
@@ -177,11 +185,17 @@ public class MainActivity extends Activity {
                     sendNativeDetectionError("Android検知にはマイク許可が必要です");
                     return;
                 }
+                if (!hasExactAlarmPermission()) {
+                    // Without it the alarm may be late or fail to ring at all.
+                    sendNativeDetectionError("「アラームとリマインダー」を許可してから、もう一度開始してください");
+                    openExactAlarmSettings();
+                    return;
+                }
                 Intent intent = new Intent(MainActivity.this, SleepDetectionService.class)
                     .setAction(SleepDetectionService.ACTION_START)
                     .putExtra(SleepDetectionService.EXTRA_DURATION_MINUTES, minutes)
                     .putExtra(SleepDetectionService.EXTRA_SENSITIVITY, sensitivity)
-                    .putExtra(SleepDetectionService.EXTRA_PLACEMENT_MODE, placementMode)
+                    .putExtra(SleepDetectionService.EXTRA_CUE_TYPE, cueType)
                     .putExtra(SleepDetectionService.EXTRA_FALLBACK_ENABLED, fallbackEnabled)
                     .putExtra(SleepDetectionService.EXTRA_ALARM_TONE, alarmTone == null ? "system" : alarmTone)
                     .putExtra(SleepDetectionService.EXTRA_ALARM_URI, selectedAlarmUriFor(alarmTone));
@@ -195,6 +209,30 @@ public class MainActivity extends Activity {
                 new Intent(MainActivity.this, SleepDetectionService.class)
                     .setAction(SleepDetectionService.ACTION_STOP)
             ));
+        }
+
+        @JavascriptInterface
+        public void respondAwake() {
+            runOnUiThread(() -> {
+                if (!SleepDetectionService.isRunning()) return;
+                startService(
+                    new Intent(MainActivity.this, SleepDetectionService.class)
+                        .setAction(SleepDetectionService.ACTION_RESPOND)
+                );
+            });
+        }
+
+        @JavascriptInterface
+        public void testCue(String cueType) {
+            runOnUiThread(() -> {
+                if (previewCuePlayer == null) previewCuePlayer = new CuePlayer(MainActivity.this);
+                previewCuePlayer.play(cueType);
+            });
+        }
+
+        @JavascriptInterface
+        public String getSessionState() {
+            return new SessionStore(MainActivity.this).toJson();
         }
 
         @JavascriptInterface
@@ -323,6 +361,14 @@ public class MainActivity extends Activity {
         if (webView == null) return;
         webView.evaluateJavascript(
             "window.onNativePermissionStatus && window.onNativePermissionStatus(" + permissionStatusJson() + ")",
+            null
+        );
+    }
+
+    private void sendSessionToWeb() {
+        if (webView == null) return;
+        webView.evaluateJavascript(
+            "window.onNativeSession && window.onNativeSession(" + new SessionStore(this).toJson() + ")",
             null
         );
     }

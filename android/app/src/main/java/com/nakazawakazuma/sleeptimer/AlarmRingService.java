@@ -6,22 +6,36 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.media.AudioAttributes;
 import android.os.IBinder;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 
 public class AlarmRingService extends Service {
     private static final String CHANNEL_ID = "sleep_timer_alarm";
     private static final int NOTIFICATION_ID = 150226;
+    private static final long[] VIBRATION_PATTERN = {0, 700, 500};
+    private static volatile boolean running;
     private NativeAlarmPlayer player;
+    private Vibrator vibrator;
+
+    static boolean isRunning() {
+        return running;
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && AlarmScheduler.ACTION_DISMISS.equals(intent.getAction())) {
+            new SessionStore(this).clearIfRinging();
             stopAlarm();
             return START_NOT_STICKY;
         }
 
         createChannel();
         startForeground(NOTIFICATION_ID, buildNotification());
+        running = true;
+        new SessionStore(this).setRinging();
+        startVibration();
         String tone = intent == null ? "system" : intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_TONE);
         if (tone == null) tone = "system";
         String alarmUri = intent == null ? null : intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_URI);
@@ -90,7 +104,21 @@ public class AlarmRingService extends Service {
         }
     }
 
+    private void startVibration() {
+        vibrator = getSystemService(Vibrator.class);
+        if (vibrator == null || !vibrator.hasVibrator()) return;
+        vibrator.vibrate(
+            VibrationEffect.createWaveform(VIBRATION_PATTERN, 0),
+            new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
+        );
+    }
+
     private void stopAlarm() {
+        running = false;
+        if (vibrator != null) {
+            vibrator.cancel();
+            vibrator = null;
+        }
         if (player != null) {
             try {
                 player.stop();

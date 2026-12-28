@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sleep-timer-app-v1';
+const CACHE_NAME = 'sleep-timer-app-v2';
 const ASSETS = [
   './sleep_timer.html',
   './manifest.json',

@@ -18,6 +18,7 @@ import android.media.MediaRecorder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -26,89 +27,102 @@ import java.util.Locale;
 
 public class SleepDetectionService extends Service implements SensorEventListener {
     static final String ACTION_START = "com.nakazawakazuma.sleeptimer.DETECTION_START";
+    static final String ACTION_RESPOND = "com.nakazawakazuma.sleeptimer.DETECTION_RESPOND";
     static final String ACTION_STOP = "com.nakazawakazuma.sleeptimer.DETECTION_STOP";
     static final String ACTION_UPDATE = "com.nakazawakazuma.sleeptimer.DETECTION_UPDATE";
     static final String EXTRA_PAYLOAD = "payload";
     static final String EXTRA_DURATION_MINUTES = "durationMinutes";
     static final String EXTRA_SENSITIVITY = "sensitivity";
-    static final String EXTRA_PLACEMENT_MODE = "placementMode";
+    static final String EXTRA_CUE_TYPE = "cueType";
     static final String EXTRA_FALLBACK_ENABLED = "fallbackEnabled";
     static final String EXTRA_ALARM_TONE = "alarmTone";
     static final String EXTRA_ALARM_URI = "alarmUri";
 
     private static final String CHANNEL_ID = "sleep_timer_detection";
     private static final int NOTIFICATION_ID = 150227;
-    private static final int CALIBRATION_SECONDS = 20;
-    private static final int MIN_DETECTION_SECONDS = 180;
-    private static final int FALLBACK_SECONDS = 30 * 60;
+    private static final long INSURANCE_MS = 30 * 60_000L;
+    private static final long WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60_000L;
+    private static final long MIN_ALARM_LEAD_MS = 5_000;
     private static final int SAMPLE_RATE = 8000;
+    private static final int NOISE_WINDOW_SECONDS = 5;
+
+    private static volatile boolean running;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ArrayDeque<Double> audioHistory = new ArrayDeque<>();
-    private final ArrayDeque<Double> motionHistory = new ArrayDeque<>();
     private final ArrayList<Double> calibrationAudio = new ArrayList<>();
-    private final ArrayList<Double> calibrationMotion = new ArrayList<>();
     private final Runnable monitorTick = this::onMonitorTick;
 
     private SensorManager sensorManager;
-    private Sensor accelerometer;
-    private AudioRecord audioRecord;
-    private Thread audioThread;
+    private volatile AudioRecord audioRecord;
     private volatile boolean recording;
     private volatile double audioLevel;
-    private volatile double motionLevel;
-    private volatile boolean motionAvailable;
+    private double peakMotion;
     private float[] lastAcceleration;
+    private PowerManager.WakeLock wakeLock;
+    private CuePlayer cuePlayer;
+    private SessionStore session;
+    private SleepOnsetDetector detector;
 
     private int durationMinutes;
-    private int sensitivity;
-    private String placementMode;
+    private String cueType;
     private String alarmTone;
     private String alarmUri;
-    private boolean fallbackEnabled;
-    private boolean stoppedByUser;
-    private boolean calibrating;
-    private boolean asleep;
-    private int calibrationSeconds;
+    private boolean insuranceEnabled;
     private long detectionStartedAt;
-    private long lastMotionAt;
     private double baselineAudio;
-    private double baselineMotion;
-    private double sleepScore;
-    private SleepStatsStore statsStore;
-    private SleepStatsStore.Profile profile;
+
+    static boolean isRunning() {
+        return running;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        session = new SessionStore(this);
+        cuePlayer = new CuePlayer(this);
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stoppedByUser = true;
-            if (!asleep && statsStore != null) {
-                statsStore.recordCancelledSession(placementMode);
+        String action = intent == null ? null : intent.getAction();
+
+        if (ACTION_RESPOND.equals(action)) {
+            if (detector == null) {
+                stopSelf();
+            } else {
+                detector.onExplicitResponse(SystemClock.elapsedRealtime());
             }
-            sendUpdate("stopped", "検知を停止しました", 0, 0, 0, 0, false);
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_STOP.equals(action)) {
+            // The insurance alarm is already scheduled while detecting, so stopping must cancel it too.
+            AlarmScheduler.cancel(this);
+            session.clear();
+            sendUpdate("stopped", "検知を停止しました", 0, 0);
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        if (intent == null || !ACTION_START.equals(intent.getAction())) {
+        if (!ACTION_START.equals(action)) {
+            stopSelf();
             return START_NOT_STICKY;
         }
 
         durationMinutes = intent.getIntExtra(EXTRA_DURATION_MINUTES, 30);
-        sensitivity = intent.getIntExtra(EXTRA_SENSITIVITY, 3);
-        placementMode = intent.getStringExtra(EXTRA_PLACEMENT_MODE);
-        if (placementMode == null) placementMode = "bedside";
+        int sensitivity = intent.getIntExtra(EXTRA_SENSITIVITY, 3);
+        cueType = intent.getStringExtra(EXTRA_CUE_TYPE);
         alarmTone = intent.getStringExtra(EXTRA_ALARM_TONE);
         if (alarmTone == null) alarmTone = "system";
         alarmUri = intent.getStringExtra(EXTRA_ALARM_URI);
-        fallbackEnabled = intent.getBooleanExtra(EXTRA_FALLBACK_ENABLED, true);
-        statsStore = new SleepStatsStore(this);
-        profile = statsStore.profileFor(placementMode);
+        insuranceEnabled = intent.getBooleanExtra(EXTRA_FALLBACK_ENABLED, true);
 
         createChannel();
-        startForeground(NOTIFICATION_ID, buildNotification("睡眠検知中", "音量と端末の動きを端末内だけで解析しています"));
-        startDetection();
-        return START_STICKY;
+        startForeground(NOTIFICATION_ID, buildNotification("睡眠検知中", "合図への反応を端末内だけで確認しています"));
+        startDetection(sensitivity);
+        // A microphone service cannot be restarted from the background, so the insurance alarm covers a kill.
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -119,97 +133,111 @@ public class SleepDetectionService extends Service implements SensorEventListene
     @Override
     public void onDestroy() {
         stopDetection();
+        cuePlayer.release();
         super.onDestroy();
     }
 
-    private void startDetection() {
+    private void startDetection(int sensitivity) {
         stopDetection();
-        detectionStartedAt = SystemClock.elapsedRealtime();
-        lastMotionAt = detectionStartedAt;
-        calibrating = true;
-        asleep = false;
-        stoppedByUser = false;
-        calibrationSeconds = 0;
-        baselineAudio = 0;
-        baselineMotion = 0;
-        sleepScore = 0;
         audioHistory.clear();
-        motionHistory.clear();
         calibrationAudio.clear();
-        calibrationMotion.clear();
-        motionAvailable = false;
+        baselineAudio = 0;
+        peakMotion = 0;
         lastAcceleration = null;
 
-        startSensors();
-        if (!startAudioMeter()) return;
-        sendUpdate("calibrating", "環境を学習中...", 0, 0, 0, CALIBRATION_SECONDS, true);
-        handler.postDelayed(monitorTick, 1000);
+        if (!startMotionSensor()) {
+            handleDetectionError("動きセンサーを使えないため検知できません");
+            return;
+        }
+        running = true;
+        acquireWakeLock();
+        startAudioMeter();
+
+        detectionStartedAt = SystemClock.elapsedRealtime();
+        detector = new SleepOnsetDetector(detectionStartedAt, sensitivity, insuranceEnabled);
+
+        // Schedule first: this alarm survives even if the system kills detection.
+        long now = System.currentTimeMillis();
+        long insuranceAlarmAt = 0;
+        if (insuranceEnabled) {
+            insuranceAlarmAt = now + INSURANCE_MS + durationMinutes * 60_000L;
+            AlarmScheduler.schedule(this, insuranceAlarmAt, durationMinutes, alarmTone, alarmUri);
+        } else {
+            AlarmScheduler.cancel(this);
+        }
+        session.setDetecting(now, durationMinutes, now + INSURANCE_MS, insuranceAlarmAt);
+
+        handler.post(monitorTick);
     }
 
     private void stopDetection() {
+        running = false;
+        detector = null;
         handler.removeCallbacks(monitorTick);
         stopAudioMeter();
         if (sensorManager != null) {
             sensorManager.unregisterListener(this);
         }
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        wakeLock = null;
     }
 
-    private void startSensors() {
+    private void acquireWakeLock() {
+        PowerManager powerManager = getSystemService(PowerManager.class);
+        if (powerManager == null) return;
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SleepTimer:detection");
+        wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+    }
+
+    private boolean startMotionSensor() {
         sensorManager = getSystemService(SensorManager.class);
-        if (sensorManager == null) return;
-        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
-        if (accelerometer != null) {
-            sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_NORMAL);
-        }
+        if (sensorManager == null) return false;
+        Sensor accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        // A tap is a short spike, so the slower default rate would miss it.
+        return accelerometer != null
+            && sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME);
     }
 
-    private boolean startAudioMeter() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            handleDetectionError("マイク許可が必要です");
-            return false;
-        }
+    /** The microphone only postpones cues while it is noisy, so detection goes on without it. */
+    private void startAudioMeter() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
 
         int minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         );
-        if (minBuffer <= 0) {
-            handleDetectionError("マイクを開始できませんでした");
-            return false;
-        }
+        if (minBuffer <= 0) return;
 
         int bufferSize = Math.max(minBuffer, SAMPLE_RATE / 2);
+        AudioRecord recorder;
         try {
-            audioRecord = new AudioRecord(
+            recorder = new AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufferSize
             );
-        } catch (Exception e) {
-            handleDetectionError("マイクを開始できませんでした");
-            return false;
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+            recorder.release();
+            return;
         }
 
-        if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-            handleDetectionError("マイクを開始できませんでした");
-            return false;
-        }
-
+        audioRecord = recorder;
         recording = true;
-        audioThread = new Thread(() -> readAudioLoop(bufferSize), "SleepAudioMeter");
-        audioThread.start();
-        return true;
+        new Thread(() -> readAudioLoop(recorder, bufferSize), "SleepAudioMeter").start();
     }
 
-    private void readAudioLoop(int bufferSize) {
+    private void readAudioLoop(AudioRecord recorder, int bufferSize) {
         short[] buffer = new short[bufferSize / 2];
         try {
-            audioRecord.startRecording();
-            while (recording) {
-                int read = audioRecord.read(buffer, 0, buffer.length);
+            recorder.startRecording();
+            while (recording && recorder == audioRecord) {
+                int read = recorder.read(buffer, 0, buffer.length);
                 if (read < 0) {
                     throw new IllegalStateException("AudioRecord read failed: " + read);
                 }
@@ -223,14 +251,15 @@ public class SleepDetectionService extends Service implements SensorEventListene
                 audioLevel = Math.sqrt(sumSquares / read) * 100.0;
             }
         } catch (Exception e) {
-            handler.post(() -> handleDetectionError("マイク計測を継続できませんでした"));
+            audioLevel = 0;
         }
     }
 
     private void handleDetectionError(String message) {
-        recording = false;
         stopDetection();
-        sendUpdate("error", message, 0, 0, 0, 0, false);
+        AlarmScheduler.cancel(this);
+        session.clear();
+        sendUpdate("error", message, 0, 0);
         stopSelf();
     }
 
@@ -243,7 +272,6 @@ public class SleepDetectionService extends Service implements SensorEventListene
             audioRecord.release();
             audioRecord = null;
         }
-        audioThread = null;
         audioLevel = 0;
     }
 
@@ -262,159 +290,126 @@ public class SleepDetectionService extends Service implements SensorEventListene
                 + Math.pow(current[2] - lastAcceleration[2], 2)
         );
         lastAcceleration = current;
-        motionAvailable = true;
-        pushLimited(motionHistory, delta, 5);
-        motionLevel = average(motionHistory);
-        if (calibrating) calibrationMotion.add(delta);
-        if (motionLevel > motionThreshold()) lastMotionAt = SystemClock.elapsedRealtime();
+        peakMotion = Math.max(peakMotion, delta);
+        if (detector != null) detector.onMotion(SystemClock.elapsedRealtime(), delta);
     }
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
     private void onMonitorTick() {
-        double audio = audioLevel;
-        double motion = motionLevel;
+        if (detector == null) return;
+        long now = SystemClock.elapsedRealtime();
+        updateNoise(now);
 
-        if (calibrating) {
-            calibrationSeconds++;
-            calibrationAudio.add(audio);
-            if (calibrationSeconds >= CALIBRATION_SECONDS) {
-                baselineAudio = median(calibrationAudio);
-                baselineMotion = median(calibrationMotion);
-                calibrating = false;
-                sendUpdate("detecting", "睡眠検知を開始しました", audio, motion, 0, adjustedMinDetectionSeconds(), false);
-            } else {
-                sendUpdate(
-                    "calibrating",
-                    "環境を学習中...",
-                    audio,
-                    motion,
-                    calibrationSeconds / (double) CALIBRATION_SECONDS,
-                    CALIBRATION_SECONDS - calibrationSeconds,
-                    true
-                );
-            }
-            handler.postDelayed(monitorTick, 1000);
+        SleepOnsetDetector.Action action = detector.tick(now);
+        if (action == SleepOnsetDetector.Action.CUE) cuePlayer.play(cueType);
+
+        if (action == SleepOnsetDetector.Action.ASLEEP) {
+            onAsleep(now);
+            return;
+        }
+        if (action == SleepOnsetDetector.Action.GAVE_UP) {
+            finishWithInsurance("練習の合図に反応がなかったため、保険のアラームに任せます");
+            return;
+        }
+        if (insuranceEnabled && now - detectionStartedAt >= INSURANCE_MS) {
+            finishWithInsurance("30分たったため、保険設定でタイマーを開始しました");
             return;
         }
 
-        pushLimited(audioHistory, audio, 30);
-        double avgAudio = average(audioHistory);
-        long elapsed = (SystemClock.elapsedRealtime() - detectionStartedAt) / 1000;
-        long motionAge = (SystemClock.elapsedRealtime() - lastMotionAt) / 1000;
-        boolean quiet = avgAudio < quietAudioThreshold();
-        boolean motionless = motionAvailable && motionAge > 10 && motion < motionThreshold();
-        boolean loudNoise = audio > quietAudioThreshold() * 2.5 || avgAudio > quietAudioThreshold() * 1.8;
-        boolean bigMotion = motionAvailable && motion > motionThreshold() * 2.2;
-
-        updateSleepScore(quiet, motionless, loudNoise, bigMotion);
-        int targetSeconds = adjustedMinDetectionSeconds();
-        int remaining = Math.max(0, targetSeconds - (int) Math.floor(sleepScore));
-        String status = sleepStatusLabel(quiet, motionless);
-        sendUpdate("detecting", status, audio, motion, sleepScore / targetSeconds, remaining, false);
-
-        if (!asleep && sleepScore >= targetSeconds) {
-            onAsleep("睡眠開始と判定しました", false);
-            return;
-        }
-        if (!asleep && fallbackEnabled && elapsed >= FALLBACK_SECONDS) {
-            onAsleep("保険設定でタイマーを開始しました", true);
-            return;
-        }
-
+        sendProgress(now);
+        peakMotion = 0;
         handler.postDelayed(monitorTick, 1000);
     }
 
-    private void onAsleep(String message, boolean usedFallback) {
-        asleep = true;
-        int detectSeconds = (int) ((SystemClock.elapsedRealtime() - detectionStartedAt) / 1000);
-        if (statsStore != null) {
-            statsStore.recordCompletedSession(
-                placementMode,
-                detectSeconds,
-                usedFallback,
-                baselineAudio,
-                baselineMotion
-            );
+    private void updateNoise(long now) {
+        double level = audioLevel;
+        if (detector.phase() == SleepOnsetDetector.Phase.CALIBRATING) {
+            calibrationAudio.add(level);
+            baselineAudio = median(calibrationAudio);
+            return;
         }
-        long triggerAt = System.currentTimeMillis() + durationMinutes * 60_000L;
-        AlarmScheduler.schedule(this, triggerAt, durationMinutes, alarmTone, alarmUri);
-        sendUpdate("asleep", message, audioLevel, motionLevel, 1, 0, false);
+        audioHistory.addLast(level);
+        while (audioHistory.size() > NOISE_WINDOW_SECONDS) audioHistory.removeFirst();
+        if (average(audioHistory) > baselineAudio * 2 + 0.1) detector.onNoise(now);
+    }
+
+    private void onAsleep(long now) {
+        long wallNow = System.currentTimeMillis();
+        long sleepAt = wallNow - (now - detector.onsetAt());
+        long alarmAt = Math.max(wallNow + MIN_ALARM_LEAD_MS, sleepAt + durationMinutes * 60_000L);
+        AlarmScheduler.schedule(this, alarmAt, durationMinutes, alarmTone, alarmUri);
+        finish(sleepAt, alarmAt, "睡眠開始と判定しました");
+    }
+
+    /** Leaves the alarm that was scheduled at the start in place. */
+    private void finishWithInsurance(String message) {
+        long startedAt = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - detectionStartedAt);
+        long sleepAt = startedAt + INSURANCE_MS;
+        finish(sleepAt, sleepAt + durationMinutes * 60_000L, message);
+    }
+
+    private void finish(long sleepAt, long alarmAt, String message) {
+        session.setTimer(sleepAt, alarmAt);
+        broadcast(String.format(
+            Locale.US,
+            "{\"phase\":\"asleep\",\"message\":\"%s\",\"sleepAt\":%d,\"alarmAt\":%d}",
+            escapeJson(message),
+            sleepAt,
+            alarmAt
+        ));
+        stopDetection();
         stopSelf();
     }
 
-    private void updateSleepScore(boolean quiet, boolean motionless, boolean loudNoise, boolean bigMotion) {
-        double possible = 1.0;
-        double positive = quiet ? 1.0 : 0.0;
-
-        if (motionAvailable) {
-            double weight = "bed".equals(placementMode) ? 0.85 : 0.25;
-            possible += weight;
-            if (motionless) positive += weight;
+    private void sendProgress(long now) {
+        switch (detector.phase()) {
+            case CALIBRATING:
+                sendUpdate("calibrating", "揺れの基準を測っています", 0, detector.secondsUntilNextStep(now));
+                break;
+            case PRACTICE:
+                sendUpdate(
+                    "practice",
+                    detector.waitingForResponse()
+                        ? "練習の合図です。スマホをトントンと2回"
+                        : "反応を確認できませんでした。もう一度合図を出します",
+                    0,
+                    detector.secondsUntilNextStep(now)
+                );
+                break;
+            default:
+                String message = detector.waitingForResponse()
+                    ? "合図を出しました。起きていればトントン"
+                    : detector.misses() > 0
+                        ? "反応なし " + detector.misses() + "/" + detector.requiredMisses()
+                        : "起きています";
+                sendUpdate(
+                    "detecting",
+                    message,
+                    detector.misses() / (double) detector.requiredMisses(),
+                    detector.secondsUntilNextStep(now)
+                );
         }
-
-        double confidence = positive / possible;
-        double delta = confidence >= 0.9 ? 1.0 : confidence >= 0.55 ? 0.35 : -1.2;
-        if (loudNoise) delta -= 2.5;
-        if (bigMotion) delta -= "bed".equals(placementMode) ? 5.0 : 1.5;
-        int targetSeconds = adjustedMinDetectionSeconds();
-        sleepScore = Math.max(0, Math.min(targetSeconds, sleepScore + delta));
     }
 
-    private double quietAudioThreshold() {
-        double[] ratios = new double[] {0, 1.05, 0.95, 0.85, 0.75, 0.65};
-        double quietRatio = sensitivity >= 1 && sensitivity <= 5 ? ratios[sensitivity] : 0.85;
-        double absoluteQuiet = 1.2 + (6 - sensitivity) * 0.55;
-        double learnedMultiplier = profile == null ? 1.0 : profile.quietThresholdMultiplier();
-        return Math.max(absoluteQuiet, baselineAudio * quietRatio * learnedMultiplier);
-    }
-
-    private double motionThreshold() {
-        double base = Math.max(0.12, baselineMotion * (1.8 - sensitivity * 0.14));
-        double absolute = 1.15 - sensitivity * 0.14;
-        double learnedMultiplier = profile == null ? 1.0 : profile.motionThresholdMultiplier();
-        return Math.max(base, absolute) * learnedMultiplier;
-    }
-
-    private int adjustedMinDetectionSeconds() {
-        int offset = profile == null ? 0 : profile.minDetectionOffsetSeconds;
-        return Math.max(120, Math.min(240, MIN_DETECTION_SECONDS + offset));
-    }
-
-    private String sleepStatusLabel(boolean quiet, boolean motionless) {
-        int targetSeconds = adjustedMinDetectionSeconds();
-        if (sleepScore >= targetSeconds * 0.66) return "入眠候補";
-        if (sleepScore >= targetSeconds * 0.33) return "落ち着き中";
-        if (quiet && !motionless) return "動きを確認中...";
-        if (motionless && !quiet) return "音を確認中...";
-        return "睡眠検知中...";
-    }
-
-    private void sendUpdate(
-        String phase,
-        String message,
-        double audio,
-        double motion,
-        double progress,
-        int remainingSeconds,
-        boolean calibratingState
-    ) {
-        String payload = String.format(
+    private void sendUpdate(String phase, String message, double progress, int remainingSeconds) {
+        broadcast(String.format(
             Locale.US,
-            "{\"phase\":\"%s\",\"message\":\"%s\",\"audio\":%.3f,\"motion\":%.3f,\"progress\":%.3f,\"remainingSeconds\":%d,\"calibrating\":%s,\"privacy\":\"音量と動きの数値だけを端末内で解析しています\"}",
-            escapeJson(phase),
+            "{\"phase\":\"%s\",\"message\":\"%s\",\"audio\":%.3f,\"motion\":%.3f,\"progress\":%.3f,\"remainingSeconds\":%d}",
+            phase,
             escapeJson(message),
-            audio,
-            motion,
-            Math.max(0, Math.min(1, progress)),
-            remainingSeconds,
-            calibratingState ? "true" : "false"
-        );
-        Intent intent = new Intent(ACTION_UPDATE)
+            audioLevel,
+            peakMotion,
+            progress,
+            remainingSeconds
+        ));
+    }
+
+    private void broadcast(String payload) {
+        sendBroadcast(new Intent(ACTION_UPDATE)
             .setPackage(getPackageName())
-            .putExtra(EXTRA_PAYLOAD, payload);
-        sendBroadcast(intent);
+            .putExtra(EXTRA_PAYLOAD, payload));
     }
 
     private Notification buildNotification(String title, String text) {
@@ -452,11 +447,6 @@ public class SleepDetectionService extends Service implements SensorEventListene
         );
         channel.setDescription("睡眠検知中であることを明示します。録音・保存・送信は行いません。");
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
-    }
-
-    private static void pushLimited(ArrayDeque<Double> deque, double value, int limit) {
-        deque.addLast(value);
-        while (deque.size() > limit) deque.removeFirst();
     }
 
     private static double average(ArrayDeque<Double> values) {
