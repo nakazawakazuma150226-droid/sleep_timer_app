@@ -301,6 +301,8 @@
     text-align: center;
     padding: 2px 10px 4px;
   }
+  body.native .web-only, body:not(.native) .native-only { display: none; }
+  .respond-btn { width: 100%; padding: 28px 16px; margin-bottom: 12px; border: 1px solid #30363d; border-radius: 12px; background: #161b22; color: #e6edf3; font-size: 18px; }
 </style>
 </head>
 <body>
@@ -402,7 +404,25 @@
         <span class="slider-val" id="sens-out">3</span>
       </div>
     </div>
-    <div class="card">
+    <div class="card native-only">
+      <div class="card-title">合図</div>
+      <label class="option-row">
+        <input type="radio" name="cue-type" value="vibration" checked onchange="saveCueType()">
+        <span>振動
+          <span class="option-note">手や体に触れる所に置く時におすすめです。</span>
+        </span>
+      </label>
+      <label class="option-row" style="margin-top:10px">
+        <input type="radio" name="cue-type" value="tone" onchange="saveCueType()">
+        <span>小さな音
+          <span class="option-note">メディア音量で鳴ります。イヤホンでも使えます。</span>
+        </span>
+      </label>
+      <div class="action-row" style="margin-top:12px">
+        <button class="small-btn" type="button" onclick="testCue()">合図を試す</button>
+      </div>
+    </div>
+    <div class="card web-only">
       <div class="card-title">設置場所</div>
       <label class="option-row">
         <input type="radio" name="placement-mode" value="bedside" checked>
@@ -422,7 +442,7 @@
       <label class="option-row">
         <input type="checkbox" id="fallback-check" checked>
         <span>30分たっても検知できない時はタイマーを開始
-          <span class="option-note">寝落ち後に動きや環境音で検知が進まない場合の保険です。</span>
+          <span class="option-note">うまく検知できなくても起こすための保険です。OFFにすると、検知が途中で止まった時にアラームが鳴りません。</span>
         </span>
       </label>
     </div>
@@ -443,9 +463,12 @@
     <div class="card">
       <div class="card-title">使い方</div>
       <div class="detail-list">
-        <div><span>•</span><span>枕元・ベッド脇では音を優先し、ベッド上では動きも使います</span></div>
+        <div class="native-only"><span>•</span><span>ときどき小さな合図が来ます。起きていればスマホを軽くトントンとたたいてください</span></div>
+        <div class="native-only"><span>•</span><span>反応が続けて途切れると眠ったと判断し、最初に反応がなかった時刻から計ります</span></div>
+        <div class="native-only"><span>•</span><span>スマホは手の届く所に置いてください。最初に練習の合図があります</span></div>
+        <div class="web-only"><span>•</span><span>枕元・ベッド脇では音を優先し、ベッド上では動きも使います</span></div>
         <div><span>•</span><span>布団の中に入れず、充電しながら使うのがおすすめです</span></div>
-        <div><span>•</span><span>マイクが使えない場合、検知精度は大きく下がります</span></div>
+        <div class="web-only"><span>•</span><span>マイクが使えない場合、検知精度は大きく下がります</span></div>
         <div><span>•</span><span>マイクは音量だけを見ます。録音・保存・送信は行いません</span></div>
       </div>
     </div>
@@ -495,12 +518,13 @@
     </div>
 
     <div class="card">
-      <div class="progress-label">静止確認まで <span id="still-rem">—</span></div>
+      <div class="progress-label"><span class="web-only">静止確認まで</span><span class="native-only">次の確認まで</span> <span id="still-rem">—</span></div>
       <div class="progress-track"><div class="progress-fill" id="still-fill"></div></div>
     </div>
 
     <div class="log-box" id="log-box" style="display:none"><span style="color:#484f58">— ログ —</span></div>
 
+    <button class="respond-btn native-only" type="button" onclick="respondAwake()">起きています</button>
     <button class="cancel-btn" onclick="cancelAll()">✕ キャンセル</button>
   </div>
 
@@ -585,6 +609,7 @@ let durationDigits = '';
 let lastDurationMins = 30;
 let nativeDetectionActive = false;
 let nativeSleepHandled = false;
+let nativeTimerAlarmAt = 0; // Android側で予約済みのアラーム時刻(なければ0)
 
 // 改善用の状態
 let calibrating = false;
@@ -693,7 +718,7 @@ function startNativeDetection() {
   const bridge = nativeDetectionBridge();
   if (!bridge) return false;
   try {
-    bridge.startSleepDetection(selMins, sensitivity, getPlacementMode(), isFallbackEnabled(), alarmTone);
+    bridge.startSleepDetection(selMins, sensitivity, getCueType(), isFallbackEnabled(), alarmTone);
     nativeDetectionActive = true;
     nativeSleepHandled = false;
     return true;
@@ -766,23 +791,15 @@ window.onNativeDetectionUpdate = function(payload) {
   updateBars('mb', Math.min(30, motion * 18), 30);
   document.getElementById('detect-mode').textContent = 'Android検知中';
 
-  if (payload.phase === 'calibrating') {
-    document.getElementById('still-fill').style.width = '0%';
-    document.getElementById('still-rem').textContent = `${payload.remainingSeconds || 0}秒（環境学習中）`;
-    document.getElementById('detect-status').textContent = '🎤 環境を学習中...';
-    document.getElementById('detect-sub').textContent = payload.privacy || '端末内で音量と動きを解析しています';
-    return;
-  }
-
-  if (payload.phase === 'detecting') {
+  if (payload.phase === 'calibrating' || payload.phase === 'practice' || payload.phase === 'detecting') {
     const pct = Math.min(100, Math.max(0, Number(payload.progress || 0) * 100));
     const rem = Math.max(0, Number(payload.remainingSeconds || 0));
     const m = Math.floor(rem / 60);
     const s = rem % 60;
     document.getElementById('still-fill').style.width = Math.round(pct) + '%';
     document.getElementById('still-rem').textContent = m > 0 ? `${m}分${s}秒` : `${s}秒`;
-    document.getElementById('detect-status').textContent = `🟡 ${payload.message || '睡眠検知中...'}`;
-    document.getElementById('detect-sub').textContent = payload.privacy || '端末内で音量と動きを解析しています';
+    document.getElementById('detect-status').textContent = payload.message || '睡眠検知中...';
+    document.getElementById('detect-sub').textContent = nativeDetectHint(payload.phase);
     return;
   }
 
@@ -790,17 +807,89 @@ window.onNativeDetectionUpdate = function(payload) {
     nativeSleepHandled = true;
     nativeDetectionActive = false;
     log('✅ ' + (payload.message || '睡眠開始と判定！'));
-    startTimer(true);
+    startTimer(payload);
     return;
   }
 
   if (payload.phase === 'error') {
     nativeDetectionActive = false;
-    document.getElementById('detect-status').textContent = '🟡 Web検知に切り替えます';
-    document.getElementById('detect-sub').textContent = payload.message || 'Android検知を開始できませんでした';
-    startMonitor();
+    document.getElementById('detect-status').textContent = '検知を開始できませんでした';
+    document.getElementById('detect-sub').textContent = payload.message || 'もう一度お試しください';
   }
 };
+
+function nativeDetectHint(phase) {
+  if (phase === 'calibrating') return 'スマホを置いて、動かさずにお待ちください';
+  if (phase === 'practice') return '反応できると本番が始まります';
+  return '合図が来たら、起きている間だけトントンと返してください';
+}
+
+// 画面を消している間に進んだ状態を、アプリに戻った時に反映する
+window.onNativeSession = function(state) {
+  if (!state) return;
+  const phase = document.querySelector('.phase.active');
+  const phaseId = phase ? phase.id : '';
+
+  if (state.phase === 'idle') {
+    if (nativeDetectionActive || nativeTimerAlarmAt) {
+      nativeDetectionActive = false;
+      cleanup();
+      showPhase('phase-setup');
+    }
+    return;
+  }
+
+  selMins = state.durationMinutes;
+  detectStart = state.detectStartedAt;
+  if (state.phase === 'detecting') {
+    nativeDetectionActive = true;
+    nativeSleepHandled = false;
+    if (phaseId !== 'phase-detect') showPhase('phase-detect');
+  } else if (state.phase === 'timer') {
+    nativeDetectionActive = false;
+    if (nativeTimerAlarmAt !== state.alarmAt) startTimer(state);
+  } else if (state.phase === 'ringing' && phaseId !== 'phase-alarm') {
+    nativeDetectionActive = false;
+    clearInterval(timerIv);
+    sleepStart = new Date(state.sleepAt);
+    nativeTimerAlarmAt = state.alarmAt;
+    showNativeAlarmState();
+  }
+};
+
+function syncNativeSession() {
+  const bridge = nativeDetectionBridge();
+  if (!bridge || typeof bridge.getSessionState !== 'function') return;
+  try {
+    window.onNativeSession(JSON.parse(bridge.getSessionState()));
+  } catch(e) {}
+}
+
+function respondAwake() {
+  const bridge = nativeDetectionBridge();
+  if (bridge && typeof bridge.respondAwake === 'function') bridge.respondAwake();
+}
+
+function getCueType() {
+  const selected = document.querySelector('input[name="cue-type"]:checked');
+  return selected ? selected.value : 'vibration';
+}
+
+function saveCueType() {
+  localStorage.setItem('sleepTimerCueType', getCueType());
+}
+
+function testCue() {
+  const bridge = nativeDetectionBridge();
+  if (bridge && typeof bridge.testCue === 'function') bridge.testCue(getCueType());
+}
+
+function initNativeMode() {
+  document.body.classList.toggle('native', !!nativeDetectionBridge());
+  const saved = localStorage.getItem('sleepTimerCueType');
+  const input = saved && document.querySelector(`input[name="cue-type"][value="${saved}"]`);
+  if (input) input.checked = true;
+}
 
 function formatDuration(mins) {
   const h = Math.floor(mins / 60);
@@ -1040,7 +1129,7 @@ async function startDetection() {
   updateDetectionMode();
   if (startNativeDetection()) {
     document.getElementById('detect-status').textContent = 'Android検知を開始中...';
-    document.getElementById('detect-sub').textContent = '録音・保存・送信は行わず、端末内で音量と動きを解析します';
+    document.getElementById('detect-sub').textContent = nativeDetectHint('calibrating');
     document.getElementById('detect-mode').textContent = 'Android検知中';
     return;
   }
@@ -1135,14 +1224,16 @@ function getAudioLevel() {
 }
 
 function getQuietAudioThreshold() {
-  const quietRatio = [0, 1.05, 0.95, 0.85, 0.75, 0.65][sensitivity] || 0.85;
-  const absoluteQuiet = 1.2 + (6 - sensitivity) * 0.55;
+  // 感度が高いほど「静か」とみなす範囲を広げ、早く検知する
+  const quietRatio = [0, 0.65, 0.75, 0.85, 0.95, 1.05][sensitivity] || 0.85;
+  const absoluteQuiet = 1.2 + sensitivity * 0.55;
   return Math.max(absoluteQuiet, baselineAudio * quietRatio);
 }
 
 function getMotionThreshold() {
-  const base = Math.max(0.12, baselineMotion * (1.8 - sensitivity * 0.14));
-  const absolute = 1.15 - sensitivity * 0.14;
+  const strictness = 6 - sensitivity;
+  const base = Math.max(0.12, baselineMotion * (1.8 - strictness * 0.14));
+  const absolute = 1.15 - strictness * 0.14;
   return Math.max(base, absolute);
 }
 
@@ -1332,19 +1423,21 @@ function startMonitor() {
   }, 1000);
 }
 
-function startTimer(nativeAlarmAlreadyScheduled = false) {
+// nativeTimes: Android側が判定した時刻 { sleepAt, alarmAt }。Web検知の場合は省略する
+function startTimer(nativeTimes = null) {
   clearInterval(detectIv);
+  clearInterval(timerIv);
   stopDetectionSensors();
-  if (!nativeAlarmAlreadyScheduled) stopNativeDetection();
-  sleepStart = new Date();
-  const detectSecs = Math.round((Date.now() - detectStart) / 1000);
-  timerEnd = new Date(sleepStart.getTime() + selMins * 60000);
+  sleepStart = nativeTimes ? new Date(nativeTimes.sleepAt) : new Date();
+  timerEnd = nativeTimes ? new Date(nativeTimes.alarmAt) : new Date(sleepStart.getTime() + selMins * 60000);
+  nativeTimerAlarmAt = nativeTimes ? nativeTimes.alarmAt : 0;
+  const detectSecs = Math.max(0, Math.round((sleepStart.getTime() - detectStart) / 1000));
 
   document.getElementById('sleep-time-lbl').textContent = '眠りについた時刻: ' + sleepStart.toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});
   document.getElementById('alarm-time-lbl').textContent = 'アラーム予定: ' + timerEnd.toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});
   document.getElementById('stat-dur').textContent = selMins + '分';
   document.getElementById('stat-detect').textContent = detectSecs < 60 ? detectSecs + '秒' : Math.round(detectSecs/60) + '分';
-  const nativeScheduled = nativeAlarmAlreadyScheduled || scheduleNativeAlarm();
+  const nativeScheduled = !!nativeTimes || scheduleNativeAlarm();
 
   showPhase('phase-timer');
 
@@ -1352,7 +1445,7 @@ function startTimer(nativeAlarmAlreadyScheduled = false) {
     const now = Date.now();
     const remaining = Math.max(0, timerEnd - now);
     const total = selMins * 60000;
-    const pct = (total - remaining) / total;
+    const pct = Math.max(0, (total - remaining) / total);
 
     const m = Math.floor(remaining / 60000);
     const s = Math.floor((remaining % 60000) / 1000);
@@ -1569,6 +1662,7 @@ function stopDetectionSensors() {
 }
 
 function cleanup() {
+  nativeTimerAlarmAt = 0;
   clearInterval(detectIv);
   clearInterval(timerIv);
   stopAlarm();
@@ -1597,13 +1691,16 @@ function initDuration() {
   }
 }
 
+initNativeMode();
 initDuration();
 initAlarmTone();
 initAlarmChallenge();
 refreshPermissionStatus();
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') refreshPermissionStatus();
+  if (document.visibilityState !== 'visible') return;
+  refreshPermissionStatus();
+  syncNativeSession();
 });
 
 function initOnboarding() {
@@ -1611,6 +1708,7 @@ function initOnboarding() {
 }
 
 initOnboarding();
+syncNativeSession();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {

@@ -7,13 +7,15 @@ This folder contains the Google Play version scaffold.
 - `sleep_timer.html` remains the main UI and keeps browser-based sleep detection as a fallback.
 - `MainActivity` loads the web app in an Android `WebView`.
 - `SleepTimerAndroid.scheduleAlarm(minutes, triggerAtMillis)` is exposed to JavaScript.
-- When the web app detects sleep and calculates the alarm time, Android schedules a native alarm.
+- Native detection asks for a small reaction to gentle cues and treats missed reactions as sleep onset. See `docs/reaction-check-design.md`.
+- An insurance alarm is scheduled when detection starts and is replaced once sleep onset is found.
 - When the native alarm fires, `AlarmRingService` plays the selected device alarm tone and shows an alarm notification with a full-screen intent.
 - `NativeAlarmPlayer` uses Android's alarm ringtone URI through `MediaPlayer`; the app does not ship custom generated alarm tones.
 - `SleepTimerAndroid.startSleepDetection(...)` starts native sleep detection from an explicit user action.
-- `SleepDetectionService` calculates only audio RMS level and accelerometer motion level on-device. It does not save, transmit, or expose raw audio.
-- `SleepStatsStore` stores only summary statistics in app-private `SharedPreferences` and keeps separate profiles for bedside and bed placement.
-- The web app keeps its original browser-based detection as a fallback.
+- `SleepOnsetDetector` holds the decision logic in plain Java and is covered by unit tests (`./gradlew :android:app:testDebugUnitTest`).
+- `SleepDetectionService` connects the accelerometer, cues, and alarm. The microphone is only a level meter that postpones cues while it is noisy; audio is never saved or sent.
+- `SessionStore` keeps the current phase and alarm time in app-private `SharedPreferences` so the screen can catch up after being in the background.
+- The browser build keeps its original sound and motion based detection.
 
 ## Open in Android Studio
 
@@ -31,10 +33,10 @@ The Gradle task `syncWebAssets` copies these root files into Android assets at b
 
 ## Permissions to test
 
-- Microphone permission for the WebView sleep detection.
+- Microphone permission before detection starts.
 - Foreground service microphone behavior while detection is running.
 - Notification permission on Android 13+.
-- Exact alarm permission on Android 12+ if the device requires it.
+- Exact alarm permission on Android 12. Android 13+ uses `USE_EXACT_ALARM`, which is granted on install.
 - Full-screen alarm display on Android 14+.
 - Native alarm tone preview from the app settings screen.
 
@@ -44,7 +46,7 @@ The Gradle task `syncWebAssets` copies these root files into Android assets at b
 - A persistent foreground notification is visible during native detection.
 - No recording files are created.
 - No network request is needed for sleep detection.
-- Only summary stats are saved locally: counts, average detection time, average baseline audio, and average baseline motion.
+- Only the current nap is saved locally: phase, start time, sleep time, alarm time, and duration.
 - Detection stops once sleep is detected or the user cancels.
 
 ## Play Console notes

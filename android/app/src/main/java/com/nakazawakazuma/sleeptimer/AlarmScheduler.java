@@ -45,8 +45,6 @@ final class AlarmScheduler {
                 if (context instanceof Activity) {
                     requestExactAlarmPermission(context);
                     Toast.makeText(context, "正確なアラーム権限を許可すると、より確実に鳴ります", Toast.LENGTH_LONG).show();
-                } else {
-                    Toast.makeText(context, "通常アラームとして予約しました", Toast.LENGTH_LONG).show();
                 }
                 return;
             }
@@ -54,10 +52,8 @@ final class AlarmScheduler {
             AlarmManager.AlarmClockInfo info =
                 new AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent);
             alarmManager.setAlarmClock(info, operation);
-            Toast.makeText(context, "Android側でアラームを予約しました", Toast.LENGTH_SHORT).show();
         } catch (SecurityException e) {
             alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, operation);
-            Toast.makeText(context, "通常アラームとして予約しました", Toast.LENGTH_LONG).show();
         }
     }
 

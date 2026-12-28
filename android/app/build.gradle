@@ -26,6 +26,10 @@ android {
     }
 }
 
+dependencies {
+    testImplementation "junit:junit:4.13.2"
+}
+
 tasks.register("syncWebAssets", Copy) {
     from(rootProject.projectDir) {
         include "sleep_timer.html"
